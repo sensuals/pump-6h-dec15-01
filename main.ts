@@ -20,30 +20,38 @@ const P = {
   // entries (age ~100+, reserve 4-15) median -40% after 600 slots,
   // while age<=10 / reserve 0.4-2.5 entries median -4% with a fat
   // right tail (27% touch +50%). Buy the tail cheap, cut the rest.
-  maxAgeSlots: 12,
+  maxAgeSlots: 20,
   minBuyers: 2,
   minBuyShare: 0.9,
-  minReserveSol: 0.4,
-  maxReserveSol: 2.8,
+  minReserveSol: 0.2,
+  maxReserveSol: 2.5,
+  firstBuyMinSol: 0.8, // creator skin in the game, not a dust launch
+  firstBuyMaxSol: 1.5,
   probeSol: 0.04,
   minProbeSol: 0.012,
-  // adds into a proven winner
-  addAtGain: 0.6,
-  addStepGain: 0.8,
-  maxAdds: 4,
-  addSol: 0.08,
+  // adds only into a coin that already doubled: cheap tail, not top-buying
+  addAtGain: 1.0,
+  addStepGain: 1.0,
+  maxAdds: 3,
+  addSol: 0.2,
   // exits: fast. The median early coin only ever offers ~+13%.
-  stopLoss: -0.14,
-  timeStopSlots: 500,
+  stopLoss: -0.08,
+  timeStopSlots: 200,
   timeStopMinGain: 0.05,
   trailArmGain: 0.35,
   trailDrop: 0.3,
   harvest: [
-    [0.4, 0.5],
-    [1.0, 0.5],
-    [2.5, 0.5],
-    [5.0, 0.6],
+    [0.25, 0.6],
+    [0.6, 0.5],
+    [1.5, 0.5],
   ] as [number, number][], // [gain, fraction of remaining to sell]
+  // late sleeve: near-graduation curves with broad demand, small size,
+  // same fast exits. This is the only sleeve with real size headroom
+  // (the order cap is 1% of reserve), so it carries the right tail.
+  lateMinReserveSol: 55,
+  lateMaxReserveSol: 80,
+  lateMinBuyers: 25,
+  lateSol: 0.25,
   // pacing: the guardrail wants round trips on at least 20 coins, so if
   // entries run far behind the clock, loosen the buyer gate a little.
   paceSlotsPerCoin: 2200,
@@ -62,6 +70,7 @@ interface MintInfo {
   recentBuyVol: number;
   recentSellVol: number;
   recentTrades: number;
+  firstBuySol: number;
 }
 
 interface PosInfo {
@@ -117,6 +126,7 @@ function ingest(batch: Batch): void {
           recentBuyVol: 0,
           recentSellVol: 0,
           recentTrades: 0,
+          firstBuySol: 0,
         });
       }
     } else if (e.event === 'TradeEvent') {
@@ -132,6 +142,7 @@ function ingest(batch: Batch): void {
           recentBuyVol: 0,
           recentSellVol: 0,
           recentTrades: 0,
+          firstBuySol: 0,
         };
         mints.set(e.mint, info);
       }
@@ -139,6 +150,7 @@ function ingest(batch: Batch): void {
       info.trades += 1;
       info.recentTrades += 1;
       if (e.is_buy) {
+        if (info.buyVol === 0) info.firstBuySol = vol;
         info.buyers.add(e.user);
         info.buyVol += vol;
         info.recentBuyVol += vol;
@@ -280,6 +292,7 @@ function findEntries(state: BotState, batch: Batch, orders: OrderInput[]): void 
     if (total <= 0 || info.buyVol / total < minShare) continue;
     const reserve = reserveSol(state, mint);
     if (reserve < P.minReserveSol || reserve > P.maxReserveSol) continue;
+    if (info.firstBuySol < P.firstBuyMinSol || info.firstBuySol > P.firstBuyMaxSol) continue;
     const score = info.buyers.size * (info.buyVol / total) + reserve - age * 0.05;
     candidates.push({ mint, score, info });
   }
@@ -302,6 +315,52 @@ function findEntries(state: BotState, batch: Batch, orders: OrderInput[]): void 
       lastAddGain: 0,
     });
     opened += 1;
+  }
+
+  // Extra sleeves, only with a free position slot left.
+  // Pacing filler: the guardrail needs round trips on 20+ coins in a
+  // 6-hour final. If selective entries run behind that pace, take tiny
+  // minimum-size probes on merely decent young curves. A filler loss is
+  // ~0.002 SOL; missing the guardrail forfeits any prize at all.
+  // Late sleeve: near-graduation broad demand, sized for the tail.
+  const desiredCoins = 24 * Math.min(1, elapsed / 45000);
+  let deficit = desiredCoins - tradedCoins.size - opened;
+  const extra: { mint: string; size: number; prio: number }[] = [];
+  for (const [mint, info] of mints) {
+    if (state.positions.has(mint) || pending.has(mint) || tradedCoins.has(mint)) continue;
+    const age = batch.slot - info.createdSlot;
+    const total = info.buyVol + info.sellVol;
+    if (total <= 0) continue;
+    const share = info.buyVol / total;
+    const reserve = reserveSol(state, mint);
+    if (
+      reserve >= P.lateMinReserveSol && reserve <= P.lateMaxReserveSol &&
+      share >= 0.75 && info.buyers.size >= P.lateMinBuyers && age <= 3000
+    ) {
+      extra.push({ mint, size: Math.min(P.lateSol, reserve * 0.0095), prio: 2 });
+    } else if (
+      deficit >= 3 && elapsed > 8000 && age <= 80 &&
+      reserve >= 0.8 && reserve <= 6 && share >= 0.75 && info.buyers.size >= 3
+    ) {
+      extra.push({ mint, size: 0.011, prio: 1 });
+    }
+  }
+  extra.sort((a, b) => b.prio - a.prio || b.size - a.size);
+  for (const e of extra) {
+    if (opened >= room || orders.length >= 12) break;
+    const free = Number(state.freeCashLamports()) / SOL;
+    if (e.size < 0.0105 || e.size >= free * 0.4) continue;
+    orders.push(buyOrder(e.mint, e.size, e.prio === 2 ? 'lt' : 'fl'));
+    pending.add(e.mint);
+    positions.set(e.mint, {
+      entrySlot: batch.slot,
+      adds: 0,
+      peakPrice: priceOf(state, e.mint),
+      harvestStage: 0,
+      lastAddGain: 0,
+    });
+    opened += 1;
+    if (e.prio === 1) deficit -= 1;
   }
 }
 
