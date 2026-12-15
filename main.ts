@@ -15,30 +15,34 @@ const SOL = Number(LAMPORTS_PER_SOL);
 
 // ---- tuning knobs (kept together so sweeps edit one place) ----
 const P = {
-  // probe entry on a young curve
-  maxAgeSlots: 160, // only young curves
-  minBuyers: 9, // distinct buyers seen
-  minBuyShare: 0.86, // buy volume / total volume
-  minReserveSol: 1.2, // real SOL reserve floor (someone real is in)
-  maxReserveSol: 26, // above this the easy move already happened
-  probeSol: 0.07, // first risk per coin
-  minProbeSol: 0.02,
+  // probe entry: very early, before the crowd marks the price up.
+  // Offline forward-return check on the dev window: crowd-confirmed
+  // entries (age ~100+, reserve 4-15) median -40% after 600 slots,
+  // while age<=10 / reserve 0.4-2.5 entries median -4% with a fat
+  // right tail (27% touch +50%). Buy the tail cheap, cut the rest.
+  maxAgeSlots: 12,
+  minBuyers: 2,
+  minBuyShare: 0.9,
+  minReserveSol: 0.4,
+  maxReserveSol: 2.8,
+  probeSol: 0.04,
+  minProbeSol: 0.012,
   // adds into a proven winner
-  addAtGain: 0.45, // position up this much before first add
-  addStepGain: 0.55, // each further add needs this much more gain
-  maxAdds: 5,
-  addSol: 0.12,
-  // exits
-  stopLoss: -0.28,
-  timeStopSlots: 1600,
-  timeStopMinGain: 0.08,
-  trailArmGain: 0.55, // trailing stop arms after this gain
-  trailDrop: 0.38, // sell when price falls this far from peak
+  addAtGain: 0.6,
+  addStepGain: 0.8,
+  maxAdds: 4,
+  addSol: 0.08,
+  // exits: fast. The median early coin only ever offers ~+13%.
+  stopLoss: -0.14,
+  timeStopSlots: 500,
+  timeStopMinGain: 0.05,
+  trailArmGain: 0.35,
+  trailDrop: 0.3,
   harvest: [
-    [0.7, 0.35],
-    [1.6, 0.4],
-    [3.2, 0.5],
-    [6.0, 0.6],
+    [0.4, 0.5],
+    [1.0, 0.5],
+    [2.5, 0.5],
+    [5.0, 0.6],
   ] as [number, number][], // [gain, fraction of remaining to sell]
   // pacing: the guardrail wants round trips on at least 20 coins, so if
   // entries run far behind the clock, loosen the buyer gate a little.
@@ -259,8 +263,8 @@ function findEntries(state: BotState, batch: Batch, orders: OrderInput[]): void 
 
   const elapsed = startSlot >= 0 ? batch.slot - startSlot : 0;
   const behindPace = tradedCoins.size < elapsed / P.paceSlotsPerCoin;
-  const minBuyers = behindPace ? Math.max(5, P.minBuyers - 3) : P.minBuyers;
-  const minShare = behindPace ? 0.8 : P.minBuyShare;
+  const minBuyers = behindPace ? 1 : P.minBuyers;
+  const minShare = behindPace ? 0.85 : P.minBuyShare;
 
   const room = state.hello.caps.max_open_positions - state.committedPositionCount();
   if (room <= 0) return;
@@ -276,7 +280,7 @@ function findEntries(state: BotState, batch: Batch, orders: OrderInput[]): void 
     if (total <= 0 || info.buyVol / total < minShare) continue;
     const reserve = reserveSol(state, mint);
     if (reserve < P.minReserveSol || reserve > P.maxReserveSol) continue;
-    const score = info.buyers.size * (info.buyVol / total) + Math.min(reserve, 10) * 0.3;
+    const score = info.buyers.size * (info.buyVol / total) + reserve - age * 0.05;
     candidates.push({ mint, score, info });
   }
   candidates.sort((a, b) => b.score - a.score);
