@@ -166,7 +166,10 @@ function ingest(batch: Batch): void {
 
 function decayRecent(): void {
   // Recent flow is a leaky bucket: old flow fades so adds need fresh demand.
-  for (const info of mints.values()) {
+  // Only held coins need it, and the map grows all window, so stay narrow.
+  for (const mint of positions.keys()) {
+    const info = mints.get(mint);
+    if (!info) continue;
     info.recentBuyVol *= 0.92;
     info.recentSellVol *= 0.92;
     info.recentTrades *= 0.92;
@@ -323,6 +326,7 @@ function findEntries(state: BotState, batch: Batch, orders: OrderInput[]): void 
   // minimum-size probes on merely decent young curves. A filler loss is
   // ~0.002 SOL; missing the guardrail forfeits any prize at all.
   // Late sleeve: near-graduation broad demand, sized for the tail.
+  if (batch.slot % 20 !== 0) return; // extra sleeves check on a slower clock
   const desiredCoins = 24 * Math.min(1, elapsed / 45000);
   let deficit = desiredCoins - tradedCoins.size - opened;
   const extra: { mint: string; size: number; prio: number }[] = [];
