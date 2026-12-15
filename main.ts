@@ -85,6 +85,8 @@ const mints = new Map<string, MintInfo>();
 const positions = new Map<string, PosInfo>();
 const pending = new Set<string>();
 const tradedCoins = new Set<string>();
+const recentMints: { slot: number; mint: string }[] = [];
+let recentHead = 0;
 let startSlot = -1;
 let peakEquity = 10;
 let orderSeq = 0;
@@ -115,6 +117,7 @@ function ingest(batch: Batch): void {
   }
   for (const e of batch.events) {
     if (e.event === 'CreateEvent') {
+      recentMints.push({ slot: e.slot, mint: e.mint });
       if (!mints.has(e.mint)) {
         mints.set(e.mint, {
           createdSlot: e.slot,
@@ -285,8 +288,12 @@ function findEntries(state: BotState, batch: Batch, orders: OrderInput[]): void 
   if (room <= 0) return;
 
   // Rank candidates by breadth of demand, strongest first.
+  while (recentHead < recentMints.length && batch.slot - recentMints[recentHead].slot > 3000) recentHead += 1;
   const candidates: { mint: string; score: number; info: MintInfo }[] = [];
-  for (const [mint, info] of mints) {
+  for (let i = recentHead; i < recentMints.length; i++) {
+    const mint = recentMints[i].mint;
+    const info = mints.get(mint);
+    if (!info) continue;
     if (state.positions.has(mint) || pending.has(mint) || tradedCoins.has(mint)) continue;
     const age = batch.slot - info.createdSlot;
     if (age < 2 || age > P.maxAgeSlots) continue;
@@ -330,7 +337,10 @@ function findEntries(state: BotState, batch: Batch, orders: OrderInput[]): void 
   const desiredCoins = 24 * Math.min(1, elapsed / 45000);
   let deficit = desiredCoins - tradedCoins.size - opened;
   const extra: { mint: string; size: number; prio: number }[] = [];
-  for (const [mint, info] of mints) {
+  for (let i = recentHead; i < recentMints.length; i++) {
+    const mint = recentMints[i].mint;
+    const info = mints.get(mint);
+    if (!info) continue;
     if (state.positions.has(mint) || pending.has(mint) || tradedCoins.has(mint)) continue;
     const age = batch.slot - info.createdSlot;
     const total = info.buyVol + info.sellVol;
